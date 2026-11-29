@@ -58,7 +58,7 @@ jobs:
           cp android/OsmAnd/src/net/osmand/PlatformUtil.java android/CyberNavNext/src/net/osmand/
           mkdir -p android/CyberNavNext/assets/fonts
           cp skin/osmand-skin/assets/fonts/cybernav_mono.* android/CyberNavNext/assets/fonts/
-          printf "\ninclude ':CyberNavNext'\n" >> android/settings.gradle
+          printf "\ninclude ':CyberNavNext'\ninclude ':CyberNavNextCheck'\nproject(':CyberNavNextCheck').projectDir = file('CyberNavNext/check')\n" >> android/settings.gradle
           printf "\norg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8\n" >> android/gradle.properties
       - name: Build APK (release build, arm64)
         working-directory: android
@@ -97,6 +97,18 @@ jobs:
           print("engine map style is cyberNAV:", ok)
           sys.exit(0 if ok else "::error::the map engine has the stock OsmAnd style")
           EOF
+      - name: Check map download and offline routing on a real map (the app's own MapPacks URLs and Router)
+        run: |
+          set -o pipefail
+          # Same list and download URLs as MapPacks.java
+          curl -fsSL "https://download.osmand.net/get_indexes?gzip&osmandver=cyberNAV-next" | gunzip | grep -c 'type="map"' | tee count.txt
+          [ "$(cat count.txt)" -gt 100 ] || { echo "::error::map list looks wrong"; exit 1; }
+          mkdir -p maps
+          curl -fsSL -o lux.zip "https://download.osmand.net/download?event=2&osmandver=cyberNAV-next&file=Luxembourg_europe_2.obf.zip"
+          unzip -o -q lux.zip -d maps && ls -la maps
+          cd android
+          # Luxembourg City -> Esch-sur-Alzette
+          ./gradlew --no-daemon -q :CyberNavNextCheck:run --args="$GITHUB_WORKSPACE/maps 49.6116 6.1319 49.4958 5.9806"
       - uses: actions/upload-artifact@v4
         with: { name: cyberNAV-next-apk, path: cyberNAV-next.apk, retention-days: 30 }
       - name: Publish prerelease next-latest
