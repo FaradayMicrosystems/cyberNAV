@@ -1,0 +1,18 @@
+// CI check: runs the app's own Router.java on the JVM against a real OsmAnd map file.
+apply plugin: 'java'
+apply plugin: 'application'
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src', '../src']
+            include 'net/faradaymicrosystems/cybernav/next/RouteCheck.java'
+            include 'net/faradaymicrosystems/cybernav/next/Router.java'
+        }
+    }
+}
+dependencies {
+    implementation project(':OsmAnd-java')
+    implementation project(':OsmAnd-shared')
+    implementation fileTree(include: ['*.jar'], dir: rootProject.file('OsmAnd-java/libs'))
+}
+application { mainClass = 'net.faradaymicrosystems.cybernav.next.RouteCheck' }

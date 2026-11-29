@@ -1,0 +1,130 @@
+name: Build cyberNAV next (test app)
+
+# cyberNAV next: our own app on OsmAnd's back end only (routing, map reading, map engine), with no
+# OsmAnd screens. Builds next/ as a module inside an OsmAnd checkout (same pinned commits as the
+# main build), so it uses OsmAnd's libraries the way OsmAnd's own app does, and publishes the APK
+# as the prerelease "next-latest". It installs next to cyberNAV (app id ...cybernav.next) and the
+# in-app updater, which reads only the latest full release, never offers it.
+# OsmAnd: https://github.com/osmandapp/OsmAnd (GPLv3).
+on:
+  push:
+    branches: [cybernav-osmand]
+    paths: ["next/**", ".github/workflows/next.yml"]
+  pull_request:
+    branches: [cybernav-osmand]
+    paths: ["next/**", ".github/workflows/next.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: next-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: skin }
+      - name: Read pinned OsmAnd versions
+        id: v
+        run: cat skin/osmand-skin/versions.env | grep -v '^#' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with: { repository: osmandapp/OsmAnd, ref: "${{ steps.v.outputs.OSMAND_REF }}", path: android }
+      - uses: actions/checkout@v4
+        with: { repository: osmandapp/OsmAnd-resources, ref: "${{ steps.v.outputs.OSMAND_RESOURCES_REF }}", path: resources }
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - name: Map engine (wireframe 3D buildings) with the cyberNAV map style
+        run: |
+          mkdir -p cybernav-core
+          curl -fsSL --retry 3 -o cybernav-core/original.aar \
+            https://builder.osmand.net/ivy/net.osmand/OsmAndCore_androidNativeRelease/5.4/OsmAndCore_androidNativeRelease-5.4.aar
+          python3 skin/osmand-skin/core/patch_core.py cybernav-core/original.aar cybernav-core/OsmAndCore_androidNativeRelease.aar
+          curl -fsSL --retry 3 -o cybernav-core/OsmAndCore_android.aar \
+            https://builder.osmand.net/ivy/net.osmand/OsmAndCore_android/5.4/OsmAndCore_android-5.4.aar
+          python3 skin/osmand-skin/recolor.py render resources/rendering_styles/default.render.xml
+          python3 skin/next/tools/engine_style.py cybernav-core/OsmAndCore_android.aar resources/rendering_styles/default.render.xml
+      - name: Add the cyberNAV next module to the OsmAnd build (OsmAnd's own code is not changed)
+        run: |
+          cp -r skin/next android/CyberNavNext
+          # OsmAnd-java leaves its Android logging/XML shim to the app; use OsmAnd's (GPLv3) as is
+          mkdir -p android/CyberNavNext/src/net/osmand
+          cp android/OsmAnd/src/net/osmand/PlatformUtil.java android/CyberNavNext/src/net/osmand/
+          mkdir -p android/CyberNavNext/assets/fonts
+          cp skin/osmand-skin/assets/fonts/cybernav_mono.* android/CyberNavNext/assets/fonts/
+          printf "\ninclude ':CyberNavNext'\ninclude ':CyberNavNextCheck'\nproject(':CyberNavNextCheck').projectDir = file('CyberNavNext/check')\n" >> android/settings.gradle
+          printf "\norg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8\n" >> android/gradle.properties
+      - name: Build APK (release build, arm64)
+        working-directory: android
+        env:
+          NEXT_CORE_AAR: ${{ github.workspace }}/cybernav-core/OsmAndCore_androidNativeRelease.aar
+          NEXT_WRAPPER_AAR: ${{ github.workspace }}/cybernav-core/OsmAndCore_android.aar
+          NEXT_KEYSTORE: ${{ github.workspace }}/skin/android/debug.keystore
+          NEXT_VERSION_CODE: ${{ github.run_number }}
+          NEXT_VERSION_NAME: next-${{ github.run_number }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :CyberNavNext:assembleRelease
+      - name: Collect APK
+        run: |
+          apk=$(find android/CyberNavNext/build/outputs/apk -name '*.apk' | head -1)
+          echo "Built $apk"; ls -la "$apk"
+          cp "$apk" cyberNAV-next.apk
+      - name: Check the APK (app id, signed, no OsmAnd interface code, cyberNAV map style)
+        run: |
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$bt/aapt" dump badging cyberNAV-next.apk > badging.txt 2>&1 || true
+          head -1 badging.txt
+          if grep -q "ERROR" badging.txt; then grep ERROR badging.txt; echo "::error::APK manifest has errors"; exit 1; fi
+          grep -q "name='net.faradaymicrosystems.cybernav.next'" badging.txt || { echo "::error::wrong app id"; exit 1; }
+          "$bt/apksigner" verify cyberNAV-next.apk
+          python3 - <<'EOF'
+          import zipfile, zlib, sys
+          z = zipfile.ZipFile("cyberNAV-next.apk")
+          dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+          ui = dex.count(b"Lnet/osmand/plus/")
+          print("OsmAnd app (net.osmand.plus) class references:", ui)
+          if ui: sys.exit("::error::OsmAnd interface code ended up in the app")
+          libs = [n for n in z.namelist() if n.endswith("libOsmAndCoreWithJNI.so")]
+          print("map engine:", libs)
+          if not libs: sys.exit("::error::map engine missing")
+          d = z.read("assets/OsmAndCore_ResourcesBundle/map/styles/default.render.xml.qz")
+          ok = b'cybernav="phosphor-hud"' in zlib.decompress(d[4:])
+          print("engine map style is cyberNAV:", ok)
+          sys.exit(0 if ok else "::error::the map engine has the stock OsmAnd style")
+          EOF
+      - name: Check map download and offline routing on a real map (the app's own MapPacks URLs and Router)
+        run: |
+          set -o pipefail
+          # Same list and download URLs as MapPacks.java
+          curl -fsSL "https://download.osmand.net/get_indexes?gzip&osmandver=cyberNAV-next" | gunzip | grep -c 'type="map"' | tee count.txt
+          [ "$(cat count.txt)" -gt 100 ] || { echo "::error::map list looks wrong"; exit 1; }
+          mkdir -p maps
+          curl -fsSL -o lux.zip "https://download.osmand.net/download?event=2&osmandver=cyberNAV-next&file=Luxembourg_europe_2.obf.zip"
+          unzip -o -q lux.zip -d maps && ls -la maps
+          cd android
+          # Luxembourg City -> Esch-sur-Alzette
+          ./gradlew --no-daemon -q :CyberNavNextCheck:run --args="$GITHUB_WORKSPACE/maps 49.6116 6.1319 49.4958 5.9806"
+      - uses: actions/upload-artifact@v4
+        with: { name: cyberNAV-next-apk, path: cyberNAV-next.apk, retention-days: 30 }
+      - name: Publish prerelease next-latest
+        if: github.event_name != 'pull_request'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        working-directory: skin
+        run: |
+          {
+            echo "## cyberNAV next (test app), build ${{ github.run_number }}"
+            echo
+            awk '/^## /{n++} n==1' next/CHANGELOG.md | sed '1d'
+            echo
+            echo "Installs next to cyberNAV; it does not replace it. How to test: next/README.md."
+          } > ../next-notes.md
+          gh release delete next-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create next-latest ../cyberNAV-next.apk --prerelease --target "$GITHUB_SHA" \
+            --title "cyberNAV next (test app, build ${{ github.run_number }})" --notes-file ../next-notes.md
