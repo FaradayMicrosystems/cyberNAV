@@ -79,7 +79,9 @@ jobs:
       - name: Check the APK (app id, signed, no OsmAnd interface code, cyberNAV map style)
         run: |
           bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$bt/aapt" dump badging cyberNAV-next.apk | head -1 | tee badging.txt
+          "$bt/aapt" dump badging cyberNAV-next.apk > badging.txt 2>&1 || true
+          head -1 badging.txt
+          if grep -q "ERROR" badging.txt; then grep ERROR badging.txt; echo "::error::APK manifest has errors"; exit 1; fi
           grep -q "name='net.faradaymicrosystems.cybernav.next'" badging.txt || { echo "::error::wrong app id"; exit 1; }
           "$bt/apksigner" verify cyberNAV-next.apk
           python3 - <<'EOF'
